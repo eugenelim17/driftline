@@ -7,8 +7,8 @@ from pathlib import Path
 
 from .replay import (
     BASELINE, CANDIDATE, EXPERIMENTS, RECORDING, SUPPLEMENT,
-    AnnotatedCase, Comparison, Example, Experiment, Prediction, RecordedRun,
-    Replay, Run, Supplement, compare, exact_mcnemar, summarize,
+    AnnotatedCase, Example, Experiment, Prediction, RecordedRun,
+    Replay, Run, compare, exact_mcnemar, load_recordings, summarize,
 )
 
 DATABASE = RECORDING.with_name("replay.sqlite3")
@@ -44,9 +44,7 @@ CREATE TABLE IF NOT EXISTS repeats (
 
 
 def bootstrap(path: Path, recording: Path = RECORDING, supplement: Path = SUPPLEMENT) -> None:
-    migration = Comparison.model_validate_json(recording.read_bytes())
-    extra = Supplement.model_validate_json(supplement.read_bytes())
-    extra.check_inputs(migration)
+    migration, extra = load_recordings(recording.read_bytes(), supplement.read_bytes())
 
     # Replace the cache in one transaction so a reader never sees a partial recording.
     with closing(sqlite3.connect(path)) as db, db:

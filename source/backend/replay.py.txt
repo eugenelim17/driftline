@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 RECORDING = Path(__file__).resolve().parents[1] / "data" / "migration.json"
 SUPPLEMENT = RECORDING.with_name("experiments.json")
+RECORDING_SHA256 = "48ab817b91c5799b4cb62c5342ea3cbb0fe6dcf17adeb6925e6876bae0bae4dd"
+SUPPLEMENT_SHA256 = "b8e7879acc201537a801c55030c6f99775fb4462354fbe9e0874a7fcc2b03069"
 # SHA-256 of the sorted development IDs, joined by newlines.
 DEVELOPMENT_IDS_SHA256 = "b45a8d1491bdc5d7e7386b7b909353f8e189fb5c0d0e1f7f97fd45373a9fa6a3"
 Category = Literal["account", "billing", "general", "technical"]
@@ -162,6 +164,17 @@ class Comparison(PairedCases):
         if self.candidate != CANDIDATE:
             raise ValueError("Expected the recorded model migration")
         return self
+
+
+def load_recordings(migration: bytes, experiments: bytes) -> tuple[Comparison, Supplement]:
+    """Verify the exact bytes we parse for the CLI, desktop cache and static demo."""
+    if (sha256(migration).hexdigest() != RECORDING_SHA256
+            or sha256(experiments).hexdigest() != SUPPLEMENT_SHA256):
+        raise ValueError("Recording checksum mismatch. Restore the original recording files.")
+    data = Comparison.model_validate_json(migration)
+    extra = Supplement.model_validate_json(experiments)
+    extra.check_inputs(data)
+    return data, extra
 
 
 class ExperimentSummary(Record):

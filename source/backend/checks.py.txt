@@ -8,12 +8,10 @@ from typing import Annotated
 from pydantic import Field
 
 from .replay import (
-    RECORDING, SUPPLEMENT, Category, Comparison, Record, RecordedRun, Supplement,
-    classify_routes, exact_mcnemar, fingerprint,
+    RECORDING, SUPPLEMENT, Category, Comparison, Record, RecordedRun,
+    classify_routes, exact_mcnemar, fingerprint, load_recordings,
 )
 
-RECORDING_SHA256 = "48ab817b91c5799b4cb62c5342ea3cbb0fe6dcf17adeb6925e6876bae0bae4dd"
-SUPPLEMENT_SHA256 = "b8e7879acc201537a801c55030c6f99775fb4462354fbe9e0874a7fcc2b03069"
 MAX_BYTES = 1024 * 1024
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
@@ -46,13 +44,8 @@ def _read(path: Path, description: str) -> bytes:
 def _recordings() -> tuple[Comparison, dict[str, RecordedRun]]:
     migration = _read(RECORDING, "migration recording")
     experiments = _read(SUPPLEMENT, "experiments recording")
-    if (sha256(migration).hexdigest() != RECORDING_SHA256
-            or sha256(experiments).hexdigest() != SUPPLEMENT_SHA256):
-        raise MeasurementError("Recording checksum mismatch. Restore the original recording files.")
     try:
-        data = Comparison.model_validate_json(migration)
-        extra = Supplement.model_validate_json(experiments)
-        extra.check_inputs(data)
+        data, extra = load_recordings(migration, experiments)
         return data, {
             "baseline": RecordedRun(run=data.baseline, prompt=data.prompt,
                                     predictions={row.id: row.before for row in data.cases}),
@@ -62,7 +55,7 @@ def _recordings() -> tuple[Comparison, dict[str, RecordedRun]]:
             "password": extra.password,
         }
     except ValueError:
-        raise MeasurementError("Invalid recordings. Restore the original recording files.") from None
+        raise MeasurementError("Recording checksum or validation failed. Restore the original recording files.") from None
 
 
 def _named(runs: dict[str, RecordedRun], name: str) -> RecordedRun:
