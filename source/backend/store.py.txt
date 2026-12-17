@@ -6,9 +6,9 @@ from contextlib import closing
 from pathlib import Path
 
 from .replay import (
-    BASELINE, CANDIDATE, EXPERIMENTS, RECORDING, SUPPLEMENT,
-    AnnotatedCase, Example, Experiment, Prediction, RecordedRun,
-    Replay, Run, compare, exact_mcnemar, load_recordings, summarize,
+    BASELINE, EXPERIMENTS, RECORDING, SUPPLEMENT,
+    AnnotatedCase, Case, Example, Experiment, Prediction, RecordedRun,
+    Replay, Run, compare, exact_mcnemar, combined, summarize,
 )
 
 DATABASE = RECORDING.with_name("replay.sqlite3")
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS repeats (
 
 
 def bootstrap(path: Path, recording: Path = RECORDING, supplement: Path = SUPPLEMENT) -> None:
-    migration, extra = load_recordings(recording.read_bytes(), supplement.read_bytes())
+    cases, runs, secondary, holdout = combined(recording.read_bytes(), supplement.read_bytes())
 
     # Replace the cache in one transaction so a reader never sees a partial recording.
     with closing(sqlite3.connect(path)) as db, db:
@@ -59,29 +59,27 @@ def bootstrap(path: Path, recording: Path = RECORDING, supplement: Path = SUPPLE
             DELETE FROM accepted;
             DELETE FROM examples;
         """)
-        for split, rows in [("dev", migration.cases), ("holdout", extra.holdout)]:
+        for split, rows in [("dev", cases), ("holdout", holdout)]:
             for row in rows:
                 db.execute("INSERT INTO examples VALUES (?, ?, ?, ?, ?, ?)", (
                     row.id, split, row.email_subject, row.email_body,
-                    row.reference_summary, extra.secondary_categories.get(row.id),
+                    row.reference_summary, secondary.get(row.id),
                 ))
                 db.executemany("INSERT INTO accepted VALUES (?, ?, ?)", [
                     (row.id, i, label) for i, label in enumerate(row.acceptable_categories)
                 ])
 
-        for run, prompt, predictions in [
-            (BASELINE, migration.prompt, {row.id: row.before for row in migration.cases}),
-            (CANDIDATE, migration.prompt, {row.id: row.after for row in migration.cases}),
-            (extra.authentication.run, extra.authentication.prompt, extra.authentication.predictions),
-            (extra.password.run, extra.password.prompt, extra.password.predictions),
-        ]:
-            db.execute("INSERT INTO runs VALUES (?, ?, ?)", (run.run_id, run.model, prompt))
+        for recording_run in runs.values():
+            run = recording_run.run
+            db.execute("INSERT INTO runs VALUES (?, ?, ?)", (run.run_id, run.model, recording_run.prompt))
             db.executemany("INSERT INTO predictions VALUES (?, ?, ?, ?)", [
                 (run.run_id, case_id, output.category, output.summary)
-                for case_id, output in predictions.items()
+                for case_id, output in recording_run.predictions.items()
             ])
 
-        for row in migration.cases:
+        for row in cases:
+            if not isinstance(row, Case):
+                continue
             db.executemany("INSERT INTO ratings VALUES (?, ?, ?, ?)", [
                 (BASELINE.run_id, row.id, i, score) for i, score in enumerate(row.ratings)
             ])

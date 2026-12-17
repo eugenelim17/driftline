@@ -19,3 +19,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Adapted support emails (IDs 0121–0240)
+
+The 120 additional emails are adapted from Thought Vector’s Customer Support on Twitter.
+https://www.kaggle.com/datasets/thoughtvector/customer-support-on-twitter
+
+We rewrote the support conversations as email subjects and bodies and removed identifying details.
+The MIT license above applies to the original material. The adapted material is shared under
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
+https://creativecommons.org/licenses/by-nc-sa/4.0/

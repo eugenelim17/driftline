@@ -8,8 +8,8 @@ from typing import Annotated
 from pydantic import Field
 
 from .replay import (
-    RECORDING, SUPPLEMENT, Category, Comparison, Record, RecordedRun,
-    classify_routes, exact_mcnemar, fingerprint, load_recordings,
+    RECORDING, SUPPLEMENT, Category, Example, Record, RecordedRun,
+    classify_routes, exact_mcnemar, fingerprint, combined,
 )
 
 MAX_BYTES = 1024 * 1024
@@ -41,20 +41,13 @@ def _read(path: Path, description: str) -> bytes:
     return data
 
 
-def _recordings() -> tuple[Comparison, dict[str, RecordedRun]]:
+def _recordings() -> tuple[list[Example], dict[str, RecordedRun]]:
     migration = _read(RECORDING, "migration recording")
     experiments = _read(SUPPLEMENT, "experiments recording")
     try:
-        data, extra = load_recordings(migration, experiments)
-        return data, {
-            "baseline": RecordedRun(run=data.baseline, prompt=data.prompt,
-                                    predictions={row.id: row.before for row in data.cases}),
-            "migration": RecordedRun(run=data.candidate, prompt=data.prompt,
-                                     predictions={row.id: row.after for row in data.cases}),
-            "authentication": extra.authentication,
-            "password": extra.password,
-        }
-    except ValueError:
+        cases, runs, _, _ = combined(migration, experiments)
+        return cases, runs
+    except (ValueError, OSError):
         raise MeasurementError("Recording checksum or validation failed. Restore the original recording files.") from None
 
 
@@ -73,8 +66,8 @@ def _portable(recording: RecordedRun, dataset: str) -> PortableRun:
 
 
 def export_run(name: str) -> dict:
-    data, runs = _recordings()
-    return _portable(_named(runs, name), fingerprint(data.cases)).model_dump()
+    cases, runs = _recordings()
+    return _portable(_named(runs, name), fingerprint(cases)).model_dump()
 
 
 def prompt_text(name: str) -> str:
@@ -119,8 +112,8 @@ def evaluate(base: str, candidate: str | Path, prompt: Path | None = None) -> di
     """Compare by ID using only the pinned development cases and accepted labels."""
     if base == candidate:
         raise MeasurementError("Choose two different recorded runs.")
-    data, runs = _recordings()
-    dataset = fingerprint(data.cases)
+    cases, runs = _recordings()
+    dataset = fingerprint(cases)
     before = _portable(_named(runs, base), dataset)
     if isinstance(candidate, Path):
         after = _external(candidate)
@@ -129,13 +122,13 @@ def evaluate(base: str, candidate: str | Path, prompt: Path | None = None) -> di
     if after.dataset_sha256 != dataset:
         raise MeasurementError("Dataset hash mismatch. Use the original development inputs and labels.")
     if after.routes.keys() != before.routes.keys():
-        raise MeasurementError("Include exactly the 96 development IDs in candidate routes.")
+        raise MeasurementError("Include exactly the 216 development IDs in candidate routes.")
     if prompt is not None:
         _check_prompt(prompt, after.prompt_sha256)
 
     outcomes = []
     changes = {"broken": [], "fixed": []}
-    for row in data.cases:
+    for row in cases:
         old, new = before.routes[row.id], after.routes[row.id]
         status = classify_routes(old, new, row.acceptable_categories)
         outcomes.append(status)

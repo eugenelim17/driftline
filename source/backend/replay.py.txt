@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -132,6 +132,7 @@ class Supplement(Record):
 
 
 class PairedCases(Record):
+    ids_digest: ClassVar[str] = DEVELOPMENT_IDS_SHA256
     baseline: Run
     candidate: Run
     prompt: str = Field(min_length=1)
@@ -144,8 +145,8 @@ class PairedCases(Record):
         if sha256(self.prompt.encode()).hexdigest() != BASELINE_PROMPT_SHA256:
             raise ValueError("Expected the locked baseline prompt")
         ids = [case.id for case in self.cases]
-        if sha256("\n".join(ids).encode()).hexdigest() != DEVELOPMENT_IDS_SHA256:
-            raise ValueError("Expected the original 96 development cases in ID order")
+        if sha256("\n".join(ids).encode()).hexdigest() != self.ids_digest:
+            raise ValueError("Expected the pinned development cases in ID order")
         if sum(len(case.ratings) for case in self.cases) != 82:
             raise ValueError("Expected 82 matched baseline ratings")
         pairs = [
@@ -177,6 +178,93 @@ def load_recordings(migration: bytes, experiments: bytes) -> tuple[Comparison, S
     return data, extra
 
 
+ROUTING = RECORDING.with_name("routing.jsonl")
+ROUTING_SHA256 = "8b0a0048b8b21f19203f64a94ced6b5afda9433a9ddceffc62b201a7d69c9882"
+
+
+class RoutingCase(Example):
+    reference_summary: None = None
+    primary_category: Category
+    primary_routes: list[Category]
+    secondary_category: Category | None
+    secondary_routes: list[Category]
+    expected_category: Category
+
+    @model_validator(mode="after")
+    def check_choices(self):
+        for choice, routes in (
+            (self.primary_category, self.primary_routes),
+            (self.secondary_category, self.secondary_routes),
+            (self.expected_category, self.acceptable_categories),
+        ):
+            if len(set(routes)) != len(routes) or (bool(routes) if choice is None else choice not in routes):
+                raise ValueError("Invalid routing choices")
+        return self
+
+
+def routing_cases(original: Comparison, extra: Supplement):
+    raw = ROUTING.read_bytes()
+    if sha256(raw).hexdigest() != ROUTING_SHA256:
+        raise ValueError("Routing file changed")
+    cases = [RoutingCase.model_validate_json(line) for line in raw.splitlines()]
+    recorded = {c.id: c for c in original.cases}
+    new_ids = {f"gold_{n:04d}" for n in range(121, 241)}
+    ids = {c.id for c in cases}
+    if len(ids) != len(cases) or ids != recorded.keys() | new_ids or ids.intersection(c.id for c in extra.holdout):
+        raise ValueError("Incompatible routing IDs")
+    for case in cases:
+        old = recorded.get(case.id)
+        if old and (old.email_subject != case.email_subject or old.email_body != case.email_body
+                    or set(old.acceptable_categories) != set(case.acceptable_categories)
+                    or case.secondary_category != extra.secondary_categories.get(case.id)):
+            raise ValueError("Routing data disagrees with the recording")
+    return cases
+
+
+ADDITIONS = RECORDING.with_name("additions.json")
+ADDITIONS_SHA256 = "67cc742bac849f731efbd9543317a9ea56231aeb237abc495688c954c96dbb39"
+
+
+class AdditionalRun(Record):
+    predictions: dict[str, Prediction]
+    cost_nano: int = Field(ge=0)
+
+
+def load_additions() -> dict[str, AdditionalRun]:
+    raw = ADDITIONS.read_bytes()
+    if sha256(raw).hexdigest() != ADDITIONS_SHA256:
+        raise ValueError("Additional recording checksum mismatch")
+    additions = {name: AdditionalRun.model_validate(run) for name, run in json.loads(raw).items()}
+    expected = {f"gold_{n:04d}" for n in range(121, 241)}
+    if additions.keys() != {"baseline", *EXPERIMENTS} or any(
+        item.predictions.keys() != expected for item in additions.values()
+    ):
+        raise ValueError("Incomplete extra predictions")
+    return additions
+
+
+def combined(recording: bytes, supplement: bytes):
+    """Join the two recording batches by email ID for both the cache and CLI."""
+    original, extra = load_recordings(recording, supplement)
+    labels = routing_cases(original, extra)
+    additions = load_additions()
+    rows = {row.id: row for row in original.cases}
+    cases = [rows.get(label.id, label) for label in labels]
+    secondary = dict(extra.secondary_categories)
+    secondary.update({r.id: r.secondary_category for r in labels if r.secondary_category})
+    runs = {
+        "baseline": RecordedRun(run=original.baseline, prompt=original.prompt,
+                                predictions={r.id: r.before for r in original.cases}),
+        "migration": RecordedRun(run=original.candidate, prompt=original.prompt,
+                                 predictions={r.id: r.after for r in original.cases}),
+        "authentication": extra.authentication,
+        "password": extra.password,
+    }
+    for name, run in runs.items():
+        run.predictions.update(additions[name].predictions)
+    return cases, runs, secondary, extra.holdout
+
+
 class ExperimentSummary(Record):
     id: Experiment
     title: str
@@ -187,15 +275,27 @@ class ExperimentSummary(Record):
 
 
 class AnnotatedCase(Case):
+    repeats: list[bool]
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        if int(self.id[-4:]) > 120:
+            if self.repeats or self.ratings or self.reference_summary is not None:
+                raise ValueError("No repeats or ratings were collected for the added emails")
+        elif len(self.repeats) != 10:
+            raise ValueError("Original baseline requires ten repeats")
+        return self
+
     secondary_category: Category | None
 
 
 class Replay(PairedCases):
+    ids_digest: ClassVar[str] = "ec5c63f3f85c87a338ccb236edc8fb8245c985c7edb0d9912b1773d477cc7f91"
     p_value: float
     experiment: Experiment
     candidate_prompt: str
     experiments: list[ExperimentSummary]
-    cases: list[AnnotatedCase]
+    cases: list[AnnotatedCase] = Field(min_length=216, max_length=216)
 
 
 def compare(examples: list[Example], baseline: RecordedRun, candidate: RecordedRun) -> dict[str, Status]:
