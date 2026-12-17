@@ -1,0 +1,161 @@
+"""Compare complete sets of development routes without a server, database or model."""
+
+import json
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field
+
+from .replay import (
+    RECORDING, SUPPLEMENT, Category, Comparison, Record, RecordedRun, Supplement,
+    classify_routes, exact_mcnemar, fingerprint,
+)
+
+RECORDING_SHA256 = "48ab817b91c5799b4cb62c5342ea3cbb0fe6dcf17adeb6925e6876bae0bae4dd"
+SUPPLEMENT_SHA256 = "b8e7879acc201537a801c55030c6f99775fb4462354fbe9e0874a7fcc2b03069"
+MAX_BYTES = 1024 * 1024
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class MeasurementError(Exception):
+    """A safe explanation for the CLI. Never echo paths or candidate input."""
+
+
+class PortableRun(Record):
+    schema_version: int = Field(ge=1, le=1)
+    model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    dataset_sha256: Digest
+    prompt_sha256: Digest
+    routes: dict[str, Category]
+
+
+def _read(path: Path, description: str) -> bytes:
+    try:
+        if not path.is_file():
+            raise ValueError
+        with path.open("rb") as source:
+            data = source.read(MAX_BYTES + 1)
+    except (OSError, ValueError):
+        raise MeasurementError(f"Cannot read {description}. Supply a readable file.") from None
+    if len(data) > MAX_BYTES:
+        raise MeasurementError(f"Keep {description} within 1 MiB.")
+    return data
+
+
+def _recordings() -> tuple[Comparison, dict[str, RecordedRun]]:
+    migration = _read(RECORDING, "migration recording")
+    experiments = _read(SUPPLEMENT, "experiments recording")
+    if (sha256(migration).hexdigest() != RECORDING_SHA256
+            or sha256(experiments).hexdigest() != SUPPLEMENT_SHA256):
+        raise MeasurementError("Recording checksum mismatch. Restore the original recording files.")
+    try:
+        data = Comparison.model_validate_json(migration)
+        extra = Supplement.model_validate_json(experiments)
+        extra.check_inputs(data)
+        return data, {
+            "baseline": RecordedRun(run=data.baseline, prompt=data.prompt,
+                                    predictions={row.id: row.before for row in data.cases}),
+            "migration": RecordedRun(run=data.candidate, prompt=data.prompt,
+                                     predictions={row.id: row.after for row in data.cases}),
+            "authentication": extra.authentication,
+            "password": extra.password,
+        }
+    except ValueError:
+        raise MeasurementError("Invalid recordings. Restore the original recording files.") from None
+
+
+def _named(runs: dict[str, RecordedRun], name: str) -> RecordedRun:
+    if name not in runs:
+        raise MeasurementError("Choose baseline, migration, authentication or password.")
+    return runs[name]
+
+
+def _portable(recording: RecordedRun, dataset: str) -> PortableRun:
+    return PortableRun(
+        schema_version=1, model=recording.run.model, dataset_sha256=dataset,
+        prompt_sha256=sha256(recording.prompt.encode()).hexdigest(),
+        routes={key: value.category for key, value in recording.predictions.items()},
+    )
+
+
+def export_run(name: str) -> dict:
+    data, runs = _recordings()
+    return _portable(_named(runs, name), fingerprint(data.cases)).model_dump()
+
+
+def prompt_text(name: str) -> str:
+    _, runs = _recordings()
+    return _named(runs, name).prompt
+
+
+def _unique_keys(pairs: list[tuple]) -> dict:
+    # JSON normally discards earlier answers when an ID occurs more than once.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise MeasurementError("Duplicate JSON key. Include each field and route ID once.")
+    return result
+
+
+def _external(path: Path) -> PortableRun:
+    raw = _read(path, "candidate file")
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        raise MeasurementError("Supply a valid UTF-8 JSON candidate file.") from None
+    try:
+        return PortableRun.model_validate(obj)
+    except ValueError:
+        raise MeasurementError(
+            "Invalid candidate. Check schema version 1, model ID, SHA-256 hashes and route categories."
+        ) from None
+
+
+def _check_prompt(path: Path, expected: str) -> None:
+    raw = _read(path, "candidate prompt")
+    try:
+        if not raw.decode("utf-8").strip():
+            raise ValueError
+    except ValueError:
+        raise MeasurementError("Supply a nonblank UTF-8 prompt.") from None
+    if sha256(raw).hexdigest() != expected:
+        raise MeasurementError("Candidate prompt hash mismatch. Check exact bytes including newlines.")
+
+
+def evaluate(base: str, candidate: str | Path, prompt: Path | None = None) -> dict:
+    """Compare by ID using only the pinned development cases and accepted labels."""
+    if base == candidate:
+        raise MeasurementError("Choose two different recorded runs.")
+    data, runs = _recordings()
+    dataset = fingerprint(data.cases)
+    before = _portable(_named(runs, base), dataset)
+    if isinstance(candidate, Path):
+        after = _external(candidate)
+    else:
+        after = _portable(_named(runs, candidate), dataset)
+    if after.dataset_sha256 != dataset:
+        raise MeasurementError("Dataset hash mismatch. Use the original development inputs and labels.")
+    if after.routes.keys() != before.routes.keys():
+        raise MeasurementError("Include exactly the 96 development IDs in candidate routes.")
+    if prompt is not None:
+        _check_prompt(prompt, after.prompt_sha256)
+
+    outcomes = []
+    changes = {"broken": [], "fixed": []}
+    for row in data.cases:
+        old, new = before.routes[row.id], after.routes[row.id]
+        status = classify_routes(old, new, row.acceptable_categories)
+        outcomes.append(status)
+        if status in changes:
+            changes[status].append({
+                "id": row.id, "before": old, "after": new, "accepted": row.acceptable_categories,
+            })
+    passed = outcomes.count("pass")
+    return {
+        "before_correct": passed + len(changes["broken"]),
+        "after_correct": passed + len(changes["fixed"]),
+        "total": len(outcomes), "p_value": exact_mcnemar(outcomes),
+        "before_model": before.model, "after_model": after.model,
+        "before_prompt_sha256": before.prompt_sha256, "after_prompt_sha256": after.prompt_sha256,
+        "dataset_sha256": dataset, **changes,
+    }

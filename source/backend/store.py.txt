@@ -1,0 +1,161 @@
+"""Build a disposable SQLite cache of the portable recordings, then query it read-only."""
+
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+from pathlib import Path
+
+from .replay import (
+    BASELINE, CANDIDATE, EXPERIMENTS, RECORDING, SUPPLEMENT,
+    AnnotatedCase, Comparison, Example, Experiment, Prediction, RecordedRun,
+    Replay, Run, Supplement, compare, exact_mcnemar, summarize,
+)
+
+DATABASE = RECORDING.with_name("replay.sqlite3")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS examples (
+    id TEXT PRIMARY KEY, split TEXT NOT NULL, email_subject TEXT, email_body TEXT NOT NULL,
+    reference_summary TEXT, secondary_category TEXT
+);
+CREATE TABLE IF NOT EXISTS accepted (
+    example_id TEXT REFERENCES examples, position INTEGER, category TEXT NOT NULL,
+    PRIMARY KEY (example_id, position)
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY, model TEXT NOT NULL, prompt TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS predictions (
+    run_id TEXT REFERENCES runs, example_id TEXT REFERENCES examples,
+    category TEXT NOT NULL, summary TEXT NOT NULL,
+    PRIMARY KEY (run_id, example_id)
+);
+CREATE TABLE IF NOT EXISTS ratings (
+    run_id TEXT, example_id TEXT, position INTEGER, score INTEGER NOT NULL,
+    PRIMARY KEY (run_id, example_id, position),
+    FOREIGN KEY (run_id, example_id) REFERENCES predictions
+);
+CREATE TABLE IF NOT EXISTS repeats (
+    run_id TEXT, example_id TEXT, position INTEGER, correct INTEGER NOT NULL,
+    PRIMARY KEY (run_id, example_id, position),
+    FOREIGN KEY (run_id, example_id) REFERENCES predictions
+);
+"""
+
+
+def bootstrap(path: Path, recording: Path = RECORDING, supplement: Path = SUPPLEMENT) -> None:
+    migration = Comparison.model_validate_json(recording.read_bytes())
+    extra = Supplement.model_validate_json(supplement.read_bytes())
+    extra.check_inputs(migration)
+
+    # Replace the cache in one transaction so a reader never sees a partial recording.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executescript(SCHEMA)
+        db.executescript("""
+            BEGIN IMMEDIATE;
+            DELETE FROM ratings;
+            DELETE FROM repeats;
+            DELETE FROM predictions;
+            DELETE FROM runs;
+            DELETE FROM accepted;
+            DELETE FROM examples;
+        """)
+        for split, rows in [("dev", migration.cases), ("holdout", extra.holdout)]:
+            for row in rows:
+                db.execute("INSERT INTO examples VALUES (?, ?, ?, ?, ?, ?)", (
+                    row.id, split, row.email_subject, row.email_body,
+                    row.reference_summary, extra.secondary_categories.get(row.id),
+                ))
+                db.executemany("INSERT INTO accepted VALUES (?, ?, ?)", [
+                    (row.id, i, label) for i, label in enumerate(row.acceptable_categories)
+                ])
+
+        for run, prompt, predictions in [
+            (BASELINE, migration.prompt, {row.id: row.before for row in migration.cases}),
+            (CANDIDATE, migration.prompt, {row.id: row.after for row in migration.cases}),
+            (extra.authentication.run, extra.authentication.prompt, extra.authentication.predictions),
+            (extra.password.run, extra.password.prompt, extra.password.predictions),
+        ]:
+            db.execute("INSERT INTO runs VALUES (?, ?, ?)", (run.run_id, run.model, prompt))
+            db.executemany("INSERT INTO predictions VALUES (?, ?, ?, ?)", [
+                (run.run_id, case_id, output.category, output.summary)
+                for case_id, output in predictions.items()
+            ])
+
+        for row in migration.cases:
+            db.executemany("INSERT INTO ratings VALUES (?, ?, ?, ?)", [
+                (BASELINE.run_id, row.id, i, score) for i, score in enumerate(row.ratings)
+            ])
+            db.executemany("INSERT INTO repeats VALUES (?, ?, ?, ?)", [
+                (BASELINE.run_id, row.id, i, correct) for i, correct in enumerate(row.repeats)
+            ])
+
+
+def read_run(db: sqlite3.Connection, run: Run) -> RecordedRun:
+    row = db.execute(
+        "SELECT prompt FROM runs WHERE run_id = ? AND model = ?", (run.run_id, run.model)
+    ).fetchone()
+    if not row:
+        raise ValueError(f"Missing or incompatible run {run.run_id}")
+    outputs = db.execute(
+        "SELECT example_id, category, summary FROM predictions WHERE run_id = ?", (run.run_id,)
+    )
+    return RecordedRun(
+        run=run, prompt=row[0],
+        predictions={
+            case_id: Prediction(category=category, summary=summary)
+            for case_id, category, summary in outputs
+        },
+    )
+
+
+def comparison(path: Path, experiment: Experiment) -> Replay:
+    if experiment not in EXPERIMENTS:
+        raise ValueError(f"Unknown experiment {experiment}")
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("BEGIN")
+        db.row_factory = sqlite3.Row
+        accepted = defaultdict(list)
+        for case_id, category in db.execute("SELECT example_id, category FROM accepted ORDER BY position"):
+            accepted[case_id].append(category)
+        examples = []
+        secondary = {}
+        for row in db.execute("SELECT * FROM examples WHERE split = 'dev' ORDER BY id"):
+            examples.append(Example(
+                id=row["id"], email_subject=row["email_subject"], email_body=row["email_body"],
+                reference_summary=row["reference_summary"], acceptable_categories=accepted[row["id"]],
+            ))
+            secondary[row["id"]] = row["secondary_category"]
+
+        ratings = defaultdict(list)
+        repeats = defaultdict(list)
+        for case_id, score in db.execute(
+            "SELECT example_id, score FROM ratings WHERE run_id = ? ORDER BY position", (BASELINE.run_id,)
+        ):
+            ratings[case_id].append(score)
+        for case_id, correct in db.execute(
+            "SELECT example_id, correct FROM repeats WHERE run_id = ? ORDER BY position", (BASELINE.run_id,)
+        ):
+            repeats[case_id].append(bool(correct))
+
+        baseline = read_run(db, BASELINE)
+        candidates = {key: read_run(db, run) for key, (_, run) in EXPERIMENTS.items()}
+
+    outcomes = {key: compare(examples, baseline, run) for key, run in candidates.items()}
+    candidate = candidates[experiment]
+    return Replay(
+        p_value=exact_mcnemar(list(outcomes[experiment].values())),
+        experiment=experiment, baseline=baseline.run, candidate=candidate.run,
+        prompt=baseline.prompt, candidate_prompt=candidate.prompt,
+        experiments=[summarize(key, results) for key, results in outcomes.items()],
+        cases=[
+            AnnotatedCase(
+                **row.model_dump(), secondary_category=secondary[row.id],
+                before=baseline.predictions[row.id], after=candidate.predictions[row.id],
+                ratings=ratings[row.id], repeats=repeats[row.id], status=outcomes[experiment][row.id],
+            )
+            for row in examples
+        ],
+    )

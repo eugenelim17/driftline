@@ -1,0 +1,220 @@
+"""Validate the recorded inputs and compare development runs independently of FastAPI."""
+
+import json
+from collections import Counter
+from collections.abc import Iterable
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+RECORDING = Path(__file__).resolve().parents[1] / "data" / "migration.json"
+SUPPLEMENT = RECORDING.with_name("experiments.json")
+# SHA-256 of the sorted development IDs, joined by newlines.
+DEVELOPMENT_IDS_SHA256 = "b45a8d1491bdc5d7e7386b7b909353f8e189fb5c0d0e1f7f97fd45373a9fa6a3"
+Category = Literal["account", "billing", "general", "technical"]
+Status = Literal["pass", "miss", "fixed", "broken"]
+Experiment = Literal["migration", "authentication", "password"]
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Run(Record):
+    run_id: str
+    model: str
+
+
+BASELINE = Run(run_id="run_20261111T024128Z_a443e4", model="gpt-4o-mini-2024-07-18")
+CANDIDATE = Run(run_id="run_20261210T173144Z_da0409", model="gpt-4.1-mini-2025-04-14")
+AUTHENTICATION = Run(run_id="run_20261210T173334Z_c25874", model=BASELINE.model)
+PASSWORD = Run(run_id="run_20261210T173448Z_e07476", model=BASELINE.model)
+EXPERIMENTS = {
+    "migration": ("Model upgrade", CANDIDATE),
+    "authentication": ("Authentication rule", AUTHENTICATION),
+    "password": ("Password rule", PASSWORD),
+}
+# Fingerprints of the exact displayed system text, including the trailing newline.
+BASELINE_PROMPT_SHA256 = "fc9f0fa362330ea6667d842b55a7c24c8ce42c5101faa3be812c217b717beb26"
+PROMPT_SHA256 = {
+    BASELINE.run_id: BASELINE_PROMPT_SHA256,
+    CANDIDATE.run_id: BASELINE_PROMPT_SHA256,
+    AUTHENTICATION.run_id: "52758e0b99b0940eb4a4d21c75b581fe8d18a49de04a7a8c003bbdb0e83f953d",
+    PASSWORD.run_id: "8971eeb9f894c1e2ba9c1150ee201108ec7ec68bcc5e394a31995bca3eeca600",
+}
+# From human_labels.jsonl in case ID order, retaining each pair of scores in file order.
+RATED_PAIRS_SHA256 = "3c68c07755f353f9fef61ed63496c5bfc40ee22b524ab7439313e6386515eaad"
+
+
+class Prediction(Record):
+    category: Category
+    summary: str = Field(min_length=1)
+
+
+def classify(before: Prediction, after: Prediction, accepted: list[Category]) -> Status:
+    return classify_routes(before.category, after.category, accepted)
+
+
+def classify_routes(before: Category, after: Category, accepted: list[Category]) -> Status:
+    if before in accepted:
+        return "pass" if after in accepted else "broken"
+    return "fixed" if after in accepted else "miss"
+
+
+class Example(Record):
+    id: str = Field(pattern=r"^gold_[0-9]{4}$")
+    email_subject: str | None
+    email_body: str = Field(min_length=1)
+    acceptable_categories: list[Category] = Field(min_length=1)
+    reference_summary: str | None
+
+
+def fingerprint(cases: Iterable[Example]) -> str:
+    """Identify the exact inputs and accepted categories, independent of row order."""
+    rows = [
+        (item.id, item.email_subject, item.email_body, sorted(item.acceptable_categories))
+        for item in cases
+    ]
+    if len({row[0] for row in rows}) != len(rows):
+        raise ValueError("Duplicate trial case ID")
+    return sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
+
+
+class Case(Example):
+    before: Prediction
+    after: Prediction
+    ratings: list[Annotated[int, Field(ge=1, le=5)]]
+    repeats: list[bool] = Field(min_length=10, max_length=10)
+    status: Status
+
+    @model_validator(mode="after")
+    def check_pair(self) -> Self:
+        if self.status != classify(self.before, self.after, self.acceptable_categories):
+            raise ValueError(f"{self.id}: status disagrees with predictions")
+        if len(self.ratings) != (2 if self.reference_summary else 0):
+            raise ValueError(f"{self.id}: unexpected number of baseline ratings")
+        return self
+
+
+class RecordedRun(Record):
+    run: Run
+    prompt: str = Field(min_length=1)
+    predictions: dict[str, Prediction]
+
+    @model_validator(mode="after")
+    def check_prompt(self) -> Self:
+        expected = PROMPT_SHA256.get(self.run.run_id)
+        if expected and sha256(self.prompt.encode()).hexdigest() != expected:
+            raise ValueError(f"{self.run.run_id}: unexpected system prompt")
+        return self
+
+
+class Supplement(Record):
+    authentication: RecordedRun
+    password: RecordedRun
+    secondary_categories: dict[str, Category] = Field(min_length=51, max_length=51)
+    holdout: list[Example] = Field(min_length=24, max_length=24)
+
+    def check_inputs(self, migration: "Comparison") -> None:
+        dev = {row.id for row in migration.cases}
+        all_ids = dev.union(row.id for row in self.holdout)
+        if len(all_ids) != 120 or not self.secondary_categories.keys() <= all_ids:
+            raise ValueError("Expected distinct holdout cases and known secondary IDs")
+        if sum(bool(row.reference_summary) for row in self.holdout) != 9:
+            raise ValueError("Expected nine holdout reference summaries")
+        for candidate, expected in [(self.authentication, AUTHENTICATION), (self.password, PASSWORD)]:
+            if candidate.run != expected or candidate.predictions.keys() != dev:
+                raise ValueError(f"{expected.run_id}: incompatible or incomplete run")
+
+
+class PairedCases(Record):
+    baseline: Run
+    candidate: Run
+    prompt: str = Field(min_length=1)
+    cases: list[Case] = Field(min_length=96, max_length=96)
+
+    @model_validator(mode="after")
+    def check_baseline(self) -> Self:
+        if self.baseline != BASELINE:
+            raise ValueError("Expected the locked baseline")
+        if sha256(self.prompt.encode()).hexdigest() != BASELINE_PROMPT_SHA256:
+            raise ValueError("Expected the locked baseline prompt")
+        ids = [case.id for case in self.cases]
+        if sha256("\n".join(ids).encode()).hexdigest() != DEVELOPMENT_IDS_SHA256:
+            raise ValueError("Expected the original 96 development cases in ID order")
+        if sum(len(case.ratings) for case in self.cases) != 82:
+            raise ValueError("Expected 82 matched baseline ratings")
+        pairs = [
+            [case.id, case.before.summary, case.ratings] for case in self.cases if case.ratings
+        ]
+        if sha256(json.dumps(pairs).encode("utf-8")).hexdigest() != RATED_PAIRS_SHA256:
+            raise ValueError("Rated baseline summaries or scores differ from the source")
+        return self
+
+
+class Comparison(PairedCases):
+    """Original migration file, kept compatible with the first replay."""
+
+    @model_validator(mode="after")
+    def check_migration(self) -> Self:
+        if self.candidate != CANDIDATE:
+            raise ValueError("Expected the recorded model migration")
+        return self
+
+
+class ExperimentSummary(Record):
+    id: Experiment
+    title: str
+    correct: int
+    total: int
+    broken: int
+    fixed: int
+
+
+class AnnotatedCase(Case):
+    secondary_category: Category | None
+
+
+class Replay(PairedCases):
+    p_value: float
+    experiment: Experiment
+    candidate_prompt: str
+    experiments: list[ExperimentSummary]
+    cases: list[AnnotatedCase]
+
+
+def compare(examples: list[Example], baseline: RecordedRun, candidate: RecordedRun) -> dict[str, Status]:
+    """Pair by ID even when the order of predictions differs between runs."""
+    ids = {row.id for row in examples}
+    if not ids or len(ids) != len(examples):
+        raise ValueError("Expected distinct examples")
+    for run in (baseline, candidate):
+        if run.predictions.keys() != ids:
+            raise ValueError(f"{run.run.run_id}: incomplete or incompatible case coverage")
+    return {
+        row.id: classify(
+            baseline.predictions[row.id], candidate.predictions[row.id], row.acceptable_categories
+        )
+        for row in examples
+    }
+
+
+def summarize(key: Experiment, outcomes: dict[str, Status]) -> ExperimentSummary:
+    counts = Counter(outcomes.values())
+    return ExperimentSummary(
+        id=key, title=EXPERIMENTS[key][0], total=len(outcomes),
+        correct=counts["pass"] + counts["fixed"], broken=counts["broken"], fixed=counts["fixed"],
+    )
+
+
+def exact_mcnemar(outcomes: list[Status]) -> float:
+    """For matched classifications, only the cases that changed correctness vote."""
+    from scipy.stats import binomtest
+
+    fixed = outcomes.count("fixed")
+    changed = fixed + outcomes.count("broken")
+    if not changed:
+        return 1.0
+    return float(binomtest(fixed, changed, p=0.5, alternative="two-sided").pvalue)
