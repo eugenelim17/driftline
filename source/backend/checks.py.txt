@@ -1,6 +1,8 @@
 """Compare complete sets of development routes without a server, database or model."""
 
 import json
+import os
+import stat
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated
@@ -28,11 +30,31 @@ class PortableRun(Record):
     routes: dict[str, Category]
 
 
+def _open_input(name: str, flags: int) -> int:
+    path = Path(name)
+    if not hasattr(os, "O_NOFOLLOW"):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError
+        return os.open(name, flags)
+
+    # Never follow a linked file or block waiting for a named pipe.
+    flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+    if path.parent != Path("ci"):
+        return os.open(name, flags)
+
+    # Keep the CI directory itself from being replaced with a link after validation.
+    directory = os.open("ci", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return os.open(path.name, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 def _read(path: Path, description: str) -> bytes:
     try:
-        if not path.is_file():
-            raise ValueError
-        with path.open("rb") as source:
+        with open(path, "rb", opener=_open_input) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError
             data = source.read(MAX_BYTES + 1)
     except (OSError, ValueError):
         raise MeasurementError(f"Cannot read {description}. Supply a readable file.") from None
